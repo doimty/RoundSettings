@@ -20,6 +20,7 @@
 #import <CoreFoundation/CoreFoundation.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
+#import <string.h>
 #import "RSSettings.h"
 
 // Private UITableViewCell accessor for its enclosing table (present since
@@ -30,28 +31,44 @@
 
 // ---------------------------------------------------------------------------
 // Per-cell style state (associated object; restored on reuse / disable).
+//
+// Deliberately a plain C struct, NOT an ObjC class. The dylib must define
+// no ObjC classes at all: on iOS 15.1.1 the runtime fails to authenticate
+// the class_ro_t pointer of the former RSStyleState NSObject subclass while
+// realizing the class during dlopen (readClass <- map_images), crashing
+// Settings at launch before %ctor ever runs. A C struct has no class_ro_t,
+// so there is nothing to authenticate. The struct is carried in an NSValue
+// (a system class — it adds no class metadata to our binary); callers load
+// it, mutate the local copy, and save it back. No malloc, nothing to leak.
+//
+// Two fields that used to hold objects are now scalars:
+// - hostCornerCurve is a UTF-8 copy in a fixed buffer (nil -> empty string);
+//   the layer's curve values are short constants ("circular"/"continuous").
+// - hostBgView is a raw address, compared by pointer equality only and
+//   never messaged, so a dangling address is harmless (the only effect of
+//   a false match would be restoring a cornerRadius on the current
+//   backgroundView). The state is cleared on prepareForReuse.
 // ---------------------------------------------------------------------------
-@interface RSStyleState : NSObject
-@property (nonatomic) CGRect appliedBounds;
-@property (nonatomic) CGFloat appliedRadius;
-@property (nonatomic) CACornerMask appliedCorners;
-// Corner set assigned by the table-level layout pass (see RSTableDidLayout).
-@property (nonatomic) CACornerMask assignedCorners;
-@property (nonatomic) BOOL hasAssignedCorners;
-// Horizontal geometry the frame hook last applied (x/width only).
-@property (nonatomic) CGFloat appliedOriginX;
-@property (nonatomic) CGFloat appliedWidth;
-// Host layer values saved while our shape owns the cell layer.
-@property (nonatomic) CGFloat hostCornerRadius;
-@property (nonatomic) CACornerMask hostMaskedCorners;
-@property (nonatomic) BOOL hostMasksToBounds;
-@property (nonatomic, copy, nullable) NSString *hostCornerCurve;
-@property (nonatomic) CGFloat hostBgCornerRadius;
-@property (nonatomic) CGFloat hostContentCornerRadius;
-@property (nonatomic, weak, nullable) UIView *hostBgView;
-@property (nonatomic) BOOL ownsLayerShape;
-@end
-@implementation RSStyleState @end
+typedef struct {
+    CGRect appliedBounds;
+    CGFloat appliedRadius;
+    CACornerMask appliedCorners;
+    // Corner set assigned by the table-level layout pass (see RSTableDidLayout).
+    CACornerMask assignedCorners;
+    BOOL hasAssignedCorners;
+    // Horizontal geometry the frame hook last applied (x/width only).
+    CGFloat appliedOriginX;
+    CGFloat appliedWidth;
+    // Host layer values saved while our shape owns the cell layer.
+    CGFloat hostCornerRadius;
+    CACornerMask hostMaskedCorners;
+    BOOL hostMasksToBounds;
+    char hostCornerCurve[32];
+    CGFloat hostBgCornerRadius;
+    CGFloat hostContentCornerRadius;
+    const void *hostBgView;
+    BOOL ownsLayerShape;
+} RSStyleState;
 
 static char kRSStyleStateKey;
 static NSHashTable<UITableViewCell *> *sRSCells; // weak, main-thread only
@@ -59,13 +76,27 @@ static NSHashTable<UITableViewCell *> *sRSCells; // weak, main-thread only
 // Set by the crash-loop guard in %ctor; when set, every hook is a no-op.
 static BOOL sRSHooksDisabled = NO;
 
-static RSStyleState *RSStateForCell(UITableViewCell *cell, BOOL create) {
-    RSStyleState *state = objc_getAssociatedObject(cell, &kRSStyleStateKey);
-    if (!state && create) {
-        state = [RSStyleState new];
-        objc_setAssociatedObject(cell, &kRSStyleStateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-    return state;
+// Load the per-cell state into *out. Returns NO when the cell has none.
+static BOOL RSStateForCell(UITableViewCell *cell, RSStyleState *out) {
+    NSValue *value = objc_getAssociatedObject(cell, &kRSStyleStateKey);
+    if (!value) return NO;
+    [value getValue:out];
+    return YES;
+}
+
+// Save the per-cell state (read-modify-write: callers load, mutate the
+// local copy, then save).
+static void RSSaveState(UITableViewCell *cell, const RSStyleState *state) {
+    NSValue *value = [NSValue valueWithBytes:state objCType:@encode(RSStyleState)];
+    objc_setAssociatedObject(cell, &kRSStyleStateKey, value, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static void RSClearState(UITableViewCell *cell) {
+    objc_setAssociatedObject(cell, &kRSStyleStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static void RSZeroState(RSStyleState *state) {
+    memset(state, 0, sizeof(*state));
 }
 
 static UITableView *RSTableForCell(UITableViewCell *cell) {
@@ -89,8 +120,8 @@ static BOOL RSShouldStyleCell(UITableViewCell *cell, UITableView **outTable) {
 }
 
 static void RSRestoreStyle(UITableViewCell *cell) {
-    RSStyleState *state = RSStateForCell(cell, NO);
-    if (!state) return;
+    RSStyleState state;
+    if (!RSStateForCell(cell, &state)) return;
     if (state.ownsLayerShape) {
         // Restore without implicit animation: a radius change mid-scroll or
         // during reuse would otherwise visibly animate.
@@ -99,14 +130,15 @@ static void RSRestoreStyle(UITableViewCell *cell) {
         cell.layer.cornerRadius = state.hostCornerRadius;
         cell.layer.maskedCorners = state.hostMaskedCorners;
         cell.layer.masksToBounds = state.hostMasksToBounds;
-        cell.layer.cornerCurve = state.hostCornerCurve;
+        cell.layer.cornerCurve = state.hostCornerCurve[0]
+            ? [NSString stringWithUTF8String:state.hostCornerCurve] : nil;
         [CATransaction commit];
-        if (cell.backgroundView == state.hostBgView) {
+        if (cell.backgroundView == (UIView *)state.hostBgView) {
             cell.backgroundView.layer.cornerRadius = state.hostBgCornerRadius;
         }
         cell.contentView.layer.cornerRadius = state.hostContentCornerRadius;
         state.ownsLayerShape = NO;
-        state.hostBgView = nil;
+        state.hostBgView = NULL;
     }
     state.appliedBounds = CGRectZero;
     state.appliedRadius = 0;
@@ -115,6 +147,7 @@ static void RSRestoreStyle(UITableViewCell *cell) {
     state.hasAssignedCorners = NO;
     state.appliedOriginX = 0;
     state.appliedWidth = 0;
+    RSSaveState(cell, &state);
 }
 
 // The cell layer owns the rounded shape (cornerRadius + maskedCorners +
@@ -129,7 +162,8 @@ static void RSApplyStyle(UITableViewCell *cell) {
     if (!RSShouldStyleCell(cell, &table)) { RSRestoreStyle(cell); return; }
     if (!isfinite(cell.bounds.size.width) || !isfinite(cell.bounds.size.height) ||
         cell.bounds.size.width <= 0 || cell.bounds.size.height <= 0) return;
-    RSStyleState *state = RSStateForCell(cell, YES);
+    RSStyleState state;
+    if (!RSStateForCell(cell, &state)) RSZeroState(&state);
     if (!sRSCells) sRSCells = [NSHashTable weakObjectsHashTable];
     [sRSCells addObject:cell];
     // Corner set comes from the table-level layout pass. Until it has run
@@ -151,7 +185,10 @@ static void RSApplyStyle(UITableViewCell *cell) {
         state.hostCornerRadius = cell.layer.cornerRadius;
         state.hostMaskedCorners = cell.layer.maskedCorners;
         state.hostMasksToBounds = cell.layer.masksToBounds;
-        state.hostCornerCurve = cell.layer.cornerCurve;
+        const char *curveUTF8 = cell.layer.cornerCurve.UTF8String;
+        if (!curveUTF8) curveUTF8 = "";
+        strncpy(state.hostCornerCurve, curveUTF8, sizeof(state.hostCornerCurve) - 1);
+        state.hostCornerCurve[sizeof(state.hostCornerCurve) - 1] = '\0';
         state.hostBgCornerRadius = cell.backgroundView.layer.cornerRadius;
         state.hostContentCornerRadius = cell.contentView.layer.cornerRadius;
         state.hostBgView = cell.backgroundView;
@@ -173,6 +210,7 @@ static void RSApplyStyle(UITableViewCell *cell) {
     state.appliedBounds = cell.bounds;
     state.appliedRadius = radius;
     state.appliedCorners = corners;
+    RSSaveState(cell, &state);
 }
 
 // Corner sets for the visible rows, computed once per table layout pass,
@@ -203,10 +241,12 @@ static void RSTableDidLayout(UITableView *table) {
         CACornerMask corners = 0;
         if (path.row == 0) corners |= kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner;
         if (path.row == rows - 1) corners |= kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner;
-        RSStyleState *state = RSStateForCell(cell, YES);
+        RSStyleState state;
+        if (!RSStateForCell(cell, &state)) RSZeroState(&state);
         if (!state.hasAssignedCorners || state.assignedCorners != corners) {
             state.assignedCorners = corners;
             state.hasAssignedCorners = YES;
+            RSSaveState(cell, &state);
             RSApplyStyle(cell);
         }
     }
@@ -238,8 +278,12 @@ static CGRect RSInsetFrame(CGRect frame, CGFloat inset) {
     CGRect target;
     if (table) {
         if (table.style != UITableViewStyleGrouped) {
-            RSStyleState *state = RSStateForCell(self, NO);
-            if (state) { state.appliedOriginX = 0; state.appliedWidth = 0; }
+            RSStyleState state;
+            if (RSStateForCell(self, &state)) {
+                state.appliedOriginX = 0;
+                state.appliedWidth = 0;
+                RSSaveState(self, &state);
+            }
             %orig; return;
         }
         // Derive the horizontal geometry from the table, so the result is
@@ -256,8 +300,8 @@ static CGRect RSInsetFrame(CGRect frame, CGFloat inset) {
         // pass corrects the geometry once the table is known. The stored
         // values guard the provisional inset: deriving it from the incoming
         // frame again would inset twice.
-        RSStyleState *state = RSStateForCell(self, NO);
-        if (state && state.appliedOriginX == frame.origin.x &&
+        RSStyleState state;
+        if (RSStateForCell(self, &state) && state.appliedOriginX == frame.origin.x &&
             state.appliedWidth == frame.size.width) {
             %orig; return;
         }
@@ -269,9 +313,11 @@ static CGRect RSInsetFrame(CGRect frame, CGFloat inset) {
     if (target.origin.x == frame.origin.x && target.size.width == frame.size.width) {
         %orig; return;
     }
-    RSStyleState *state = RSStateForCell(self, YES);
+    RSStyleState state;
+    if (!RSStateForCell(self, &state)) RSZeroState(&state);
     state.appliedOriginX = target.origin.x;
     state.appliedWidth = target.size.width;
+    RSSaveState(self, &state);
     %orig(target);
 }
 
@@ -282,7 +328,7 @@ static CGRect RSInsetFrame(CGRect frame, CGFloat inset) {
 
 - (void)prepareForReuse {
     RSRestoreStyle(self);
-    objc_setAssociatedObject(self, &kRSStyleStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    RSClearState(self);
     [sRSCells removeObject:self];
     %orig;
 }
@@ -420,6 +466,12 @@ static void RSReloadNotificationCallback(CFNotificationCenterRef center, void *o
 // launch that survives 5 s resets the counter — including a disabled launch,
 // so the hooks re-arm on the next launch (self-recovery). The kill switch
 // lives inside Settings, so a launch crash is the worst case.
+//
+// NOTE: this guard only helps once the dylib is loaded — it runs in %ctor.
+// A crash during dlopen itself (e.g. the ObjC runtime failing to realize a
+// class while mapping the image, as RSStyleState did on iOS 15.1.1) happens
+// before %ctor, so no counter can catch it; that failure mode has to be
+// removed from the binary instead (see RSStyleState above).
 // ---------------------------------------------------------------------------
 static void RSResetLaunchCountAfterDelay(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)),
