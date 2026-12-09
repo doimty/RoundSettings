@@ -21,6 +21,15 @@ RS_SDK_PRIVFW := $(THEOS)/sdks/iPhoneOS16.5.sdk/System/Library/PrivateFrameworks
 ifneq ($(wildcard $(RS_SDK_PRIVFW)/Preferences.framework),)
 RoundSettingsPrefs_LDFLAGS += -F$(RS_SDK_PRIVFW)
 endif
+# Fail loudly if the pinned SDK path is missing. Without this, a missing SDK
+# would surface later as a confusing Preferences-framework link error (and
+# the wildcard above would silently drop the search path).
+before-all::
+	@if [ ! -d "$(RS_SDK_PRIVFW)/Preferences.framework" ]; then \
+		echo "error: pinned PrivateFrameworks SDK path missing: $(RS_SDK_PRIVFW)" >&2; \
+		echo "error: update RS_SDK_PRIVFW in roundsettingsprefs/Makefile to a theos SDK that exists." >&2; \
+		exit 1; \
+	fi
 # Root.plist and the PreferenceLoader entry plist are copied into the bundle
 # explicitly (theos only copies Resources/ by default).
 RoundSettingsPrefs_RESOURCE_FILES = Root.plist RoundSettingsPrefs.plist

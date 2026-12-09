@@ -1,11 +1,19 @@
 // RoundSettings — round the Settings app's grouped-table cells.
 //
 // Original implementation. The rounding mechanism (inset the row frame, then
-// clip it with a per-position rounded-rect mask) is the standard card-cell
-// approach; all code, structure and naming here are written for this tweak.
+// round the cell layer's own corners) is the standard card-cell approach;
+// all code, structure and naming here are written for this tweak.
 //
-// Scope: the Preferences app only (see RoundSettings.plist). Only grouped
-// tables are styled; plain tables pass through untouched.
+// Scope: the Preferences app only (see RoundSettings.plist, and the
+// main-bundle check in %ctor). Only grouped tables are styled; plain tables
+// pass through untouched.
+//
+// How the corners are decided: the corner set for a row is computed once per
+// table layout pass, in -[UITableView layoutSubviews] (after %orig, while
+// the row data is settled), from the row's position in its section. The
+// cell-level -layoutSubviews only applies the stored corner set to the
+// layer — it never queries the row count itself, so it cannot re-enter the
+// table's row-data refresh.
 
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
@@ -14,26 +22,42 @@
 #import <dlfcn.h>
 #import "RSSettings.h"
 
+// Private UITableViewCell accessor for its enclosing table (present since
+// iOS 2); guarded with respondsToSelector at runtime.
+@interface UITableViewCell (RSPrivate)
+- (nullable UITableView *)_tableView;
+@end
+
 // ---------------------------------------------------------------------------
 // Per-cell style state (associated object; restored on reuse / disable).
 // ---------------------------------------------------------------------------
 @interface RSStyleState : NSObject
-@property (nonatomic, strong) CAShapeLayer *maskLayer;
-@property (nonatomic, strong) CAShapeLayer *selectedMaskLayer;
 @property (nonatomic) CGRect appliedBounds;
 @property (nonatomic) CGFloat appliedRadius;
-@property (nonatomic) NSUInteger appliedCorners;
-@property (nonatomic) CGRect appliedFrame;
+@property (nonatomic) CACornerMask appliedCorners;
+// Corner set assigned by the table-level layout pass (see RSTableDidLayout).
+@property (nonatomic) CACornerMask assignedCorners;
+@property (nonatomic) BOOL hasAssignedCorners;
+// Horizontal geometry the frame hook last applied (x/width only).
+@property (nonatomic) CGFloat appliedOriginX;
+@property (nonatomic) CGFloat appliedWidth;
+// Host layer values saved while our shape owns the cell layer.
 @property (nonatomic) CGFloat hostCornerRadius;
+@property (nonatomic) CACornerMask hostMaskedCorners;
+@property (nonatomic) BOOL hostMasksToBounds;
+@property (nonatomic, copy, nullable) NSString *hostCornerCurve;
 @property (nonatomic) CGFloat hostBgCornerRadius;
 @property (nonatomic) CGFloat hostContentCornerRadius;
-@property (nonatomic, weak) UIView *hostBgView;
-@property (nonatomic) BOOL ownsHostRadius;
+@property (nonatomic, weak, nullable) UIView *hostBgView;
+@property (nonatomic) BOOL ownsLayerShape;
 @end
 @implementation RSStyleState @end
 
 static char kRSStyleStateKey;
 static NSHashTable<UITableViewCell *> *sRSCells; // weak, main-thread only
+
+// Set by the crash-loop guard in %ctor; when set, every hook is a no-op.
+static BOOL sRSHooksDisabled = NO;
 
 static RSStyleState *RSStateForCell(UITableViewCell *cell, BOOL create) {
     RSStyleState *state = objc_getAssociatedObject(cell, &kRSStyleStateKey);
@@ -45,6 +69,10 @@ static RSStyleState *RSStateForCell(UITableViewCell *cell, BOOL create) {
 }
 
 static UITableView *RSTableForCell(UITableViewCell *cell) {
+    if ([cell respondsToSelector:@selector(_tableView)]) {
+        UITableView *table = [cell _tableView];
+        if (table) return table;
+    }
     UIView *parent = cell.superview;
     for (NSUInteger depth = 0; parent && depth < 24; ++depth, parent = parent.superview) {
         if ([parent isKindOfClass:UITableView.class]) return (UITableView *)parent;
@@ -63,101 +91,124 @@ static BOOL RSShouldStyleCell(UITableViewCell *cell, UITableView **outTable) {
 static void RSRestoreStyle(UITableViewCell *cell) {
     RSStyleState *state = RSStateForCell(cell, NO);
     if (!state) return;
-    if (state.maskLayer && cell.layer.mask == state.maskLayer) cell.layer.mask = nil;
-    UIView *selected = cell.selectedBackgroundView;
-    if (state.selectedMaskLayer && selected && selected.layer.mask == state.selectedMaskLayer) {
-        selected.layer.mask = nil;
-    }
-    if (state.ownsHostRadius) {
+    if (state.ownsLayerShape) {
+        // Restore without implicit animation: a radius change mid-scroll or
+        // during reuse would otherwise visibly animate.
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
         cell.layer.cornerRadius = state.hostCornerRadius;
+        cell.layer.maskedCorners = state.hostMaskedCorners;
+        cell.layer.masksToBounds = state.hostMasksToBounds;
+        cell.layer.cornerCurve = state.hostCornerCurve;
+        [CATransaction commit];
         if (cell.backgroundView == state.hostBgView) {
             cell.backgroundView.layer.cornerRadius = state.hostBgCornerRadius;
         }
         cell.contentView.layer.cornerRadius = state.hostContentCornerRadius;
-        state.ownsHostRadius = NO;
+        state.ownsLayerShape = NO;
         state.hostBgView = nil;
     }
-    state.maskLayer = nil;
-    state.selectedMaskLayer = nil;
     state.appliedBounds = CGRectZero;
     state.appliedRadius = 0;
     state.appliedCorners = 0;
-    state.appliedFrame = CGRectZero;
+    state.assignedCorners = 0;
+    state.hasAssignedCorners = NO;
+    state.appliedOriginX = 0;
+    state.appliedWidth = 0;
 }
 
+// The cell layer owns the rounded shape (cornerRadius + maskedCorners +
+// continuous curve + masksToBounds). The selectedBackgroundView is a
+// subview of the cell, so the cell layer's masksToBounds clips the tap
+// highlight to the same shape — it needs no mask of its own.
 static void RSApplyStyle(UITableViewCell *cell) {
-    if (!NSThread.isMainThread) return;
+    if (sRSHooksDisabled || !NSThread.isMainThread) return;
     RSConfig config = RSConfigCurrent();
     if (!config.enabled) { RSRestoreStyle(cell); return; }
     UITableView *table = nil;
     if (!RSShouldStyleCell(cell, &table)) { RSRestoreStyle(cell); return; }
     if (!isfinite(cell.bounds.size.width) || !isfinite(cell.bounds.size.height) ||
         cell.bounds.size.width <= 0 || cell.bounds.size.height <= 0) return;
-    // Position in the section: first row rounds the top corners, last row the
-    // bottom corners, a lone row all four, middle rows stay square so the
-    // section reads as one continuous card. A nil index path (cell not
-    // registered yet) falls back to a middle row and is refined on the next
-    // pass. Reading the row count here is safe: unlike heightForRow, this
-    // does not re-enter the table's row-data refresh.
-    NSIndexPath *path = [table indexPathForCell:cell];
-    NSInteger rows = path ? [table numberOfRowsInSection:path.section] : 0;
-    BOOL first = path ? path.row == 0 : NO;
-    BOOL last = path && rows > 0 && path.row == rows - 1;
-    CGFloat radius = MIN(config.cornerRadius, MIN(cell.bounds.size.width, cell.bounds.size.height) / 2.0);
-    UIRectCorner corners = 0;
-    if (first) corners |= UIRectCornerTopLeft | UIRectCornerTopRight;
-    if (last) corners |= UIRectCornerBottomLeft | UIRectCornerBottomRight;
-    if (radius <= 0.5) corners = 0;
     RSStyleState *state = RSStateForCell(cell, YES);
     if (!sRSCells) sRSCells = [NSHashTable weakObjectsHashTable];
     [sRSCells addObject:cell];
+    // Corner set comes from the table-level layout pass. Until it has run
+    // for this cell, keep the previous corners — never fall back to
+    // "middle", and never query the row count from inside a cell layout
+    // pass (that is the re-entrancy risk this design removes).
+    CACornerMask corners = state.hasAssignedCorners ? state.assignedCorners : state.appliedCorners;
+    CGFloat radius = MIN(config.cornerRadius, MIN(cell.bounds.size.width, cell.bounds.size.height) / 2.0);
+    // Radius <= 0.5 pt means no rounding (radius 0), not a rectangular mask.
+    if (radius <= 0.5) { radius = 0; corners = 0; }
     // Fast path: identical geometry already applied. Rows lay out many times
-    // per scroll, and rebuilding the path each pass is visible jank.
-    if (state.maskLayer && cell.layer.mask == state.maskLayer &&
+    // per scroll, and touching the layer each pass is visible jank.
+    if (state.ownsLayerShape &&
         CGRectEqualToRect(state.appliedBounds, cell.bounds) &&
         state.appliedRadius == radius && state.appliedCorners == corners) {
         return;
     }
-    if (!state.maskLayer) state.maskLayer = [CAShapeLayer layer];
-    CAShapeLayer *mask = state.maskLayer;
-    mask.frame = cell.bounds;
-    if (corners == 0) {
-        mask.path = [UIBezierPath bezierPathWithRect:cell.bounds].CGPath;
-    } else {
-        mask.path = [UIBezierPath bezierPathWithRoundedRect:cell.bounds
-                                        byRoundingCorners:corners
-                                              cornerRadii:CGSizeMake(radius, radius)].CGPath;
-    }
-    if (cell.layer.mask != mask) cell.layer.mask = mask;
-    // The host may round grouped cells itself; two radii on one corner read
-    // as a notch, so the host value is cleared while our mask owns the shape.
-    if (!state.ownsHostRadius) {
+    if (!state.ownsLayerShape) {
         state.hostCornerRadius = cell.layer.cornerRadius;
+        state.hostMaskedCorners = cell.layer.maskedCorners;
+        state.hostMasksToBounds = cell.layer.masksToBounds;
+        state.hostCornerCurve = cell.layer.cornerCurve;
         state.hostBgCornerRadius = cell.backgroundView.layer.cornerRadius;
         state.hostContentCornerRadius = cell.contentView.layer.cornerRadius;
         state.hostBgView = cell.backgroundView;
-        state.ownsHostRadius = YES;
+        state.ownsLayerShape = YES;
     }
-    cell.layer.cornerRadius = 0;
+    // The host may round grouped cells itself; two radii on one corner read
+    // as a notch, so the host value is cleared while our shape owns it.
     cell.backgroundView.layer.cornerRadius = 0;
     cell.contentView.layer.cornerRadius = 0;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    cell.layer.cornerRadius = radius;
+    cell.layer.maskedCorners = corners;
+    cell.layer.cornerCurve = kCACornerCurveContinuous;
+    // Rounded: clip content to the shape. Square (radius 0): keep the
+    // host's clipping behaviour instead of forcing it off.
+    cell.layer.masksToBounds = (radius > 0.5) ? YES : state.hostMasksToBounds;
+    [CATransaction commit];
     state.appliedBounds = cell.bounds;
     state.appliedRadius = radius;
     state.appliedCorners = corners;
-    // The tap highlight follows the same shape.
-    UIView *selected = cell.selectedBackgroundView;
-    if (selected) {
-        if (!state.selectedMaskLayer) state.selectedMaskLayer = [CAShapeLayer layer];
-        CAShapeLayer *selectedMask = state.selectedMaskLayer;
-        selectedMask.frame = selected.bounds;
-        if (corners == 0) {
-            selectedMask.path = [UIBezierPath bezierPathWithRect:selected.bounds].CGPath;
-        } else {
-            selectedMask.path = [UIBezierPath bezierPathWithRoundedRect:selected.bounds
-                                                   byRoundingCorners:corners
-                                                         cornerRadii:CGSizeMake(radius, radius)].CGPath;
+}
+
+// Corner sets for the visible rows, computed once per table layout pass,
+// after the table's own layout has finished (row data settled). Runs on
+// every layout pass so insert/delete immediately fixes the neighbours;
+// visible cells only, never creates cells.
+static void RSTableDidLayout(UITableView *table) {
+    if (sRSHooksDisabled || !NSThread.isMainThread) return;
+    RSConfig config = RSConfigCurrent();
+    if (!config.enabled) return;
+    if (table.style != UITableViewStyleGrouped) return;
+    NSArray<NSIndexPath *> *visible = table.indexPathsForVisibleRows;
+    if (!visible || visible.count == 0) return;
+    NSMutableDictionary<NSNumber *, NSNumber *> *rowsBySection = [NSMutableDictionary dictionary];
+    for (NSIndexPath *path in visible) {
+        NSNumber *sectionKey = @(path.section);
+        NSNumber *rowsNum = rowsBySection[sectionKey];
+        if (!rowsNum) {
+            rowsNum = @([table numberOfRowsInSection:path.section]);
+            rowsBySection[sectionKey] = rowsNum;
         }
-        if (selected.layer.mask != selectedMask) selected.layer.mask = selectedMask;
+        NSInteger rows = rowsNum.integerValue;
+        // Row data may be mid-update; only trust index paths inside the
+        // count, and keep the previous corners for anything else.
+        if (path.row < 0 || path.row >= rows) continue;
+        UITableViewCell *cell = [table cellForRowAtIndexPath:path];
+        if (!cell) continue;
+        CACornerMask corners = 0;
+        if (path.row == 0) corners |= kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner;
+        if (path.row == rows - 1) corners |= kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner;
+        RSStyleState *state = RSStateForCell(cell, YES);
+        if (!state.hasAssignedCorners || state.assignedCorners != corners) {
+            state.assignedCorners = corners;
+            state.hasAssignedCorners = YES;
+            RSApplyStyle(cell);
+        }
     }
 }
 
@@ -178,20 +229,49 @@ static CGRect RSInsetFrame(CGRect frame, CGFloat inset) {
 %hook UITableViewCell
 
 - (void)setFrame:(CGRect)frame {
+    if (sRSHooksDisabled) { %orig; return; }
     RSConfig config = RSConfigCurrent();
     if (!NSThread.isMainThread || !config.enabled) { %orig; return; }
-    if (!RSShouldStyleCell(self, NULL)) { %orig; return; }
-    RSStyleState *state = RSStateForCell(self, NO);
-    // The host can hand back the frame it just received; insetting again
-    // would walk the row left and clip its leading icon.
-    if (state && CGRectEqualToRect(state.appliedFrame, frame)) { %orig; return; }
-    CGRect target = RSInsetFrame(frame, config.sideInset);
-    if (!CGRectEqualToRect(target, frame)) {
-        state = RSStateForCell(self, YES);
-        state.appliedFrame = target;
-    } else if (state) {
-        state.appliedFrame = CGRectZero;
+    CGFloat inset = config.sideInset;
+    if (inset <= 0) { %orig; return; }
+    UITableView *table = RSTableForCell(self);
+    CGRect target;
+    if (table) {
+        if (table.style != UITableViewStyleGrouped) {
+            RSStyleState *state = RSStateForCell(self, NO);
+            if (state) { state.appliedOriginX = 0; state.appliedWidth = 0; }
+            %orig; return;
+        }
+        // Derive the horizontal geometry from the table, so the result is
+        // idempotent: the host handing the frame back with a new y/height
+        // can never walk the row left again.
+        CGFloat targetWidth = table.bounds.size.width - 2.0 * inset;
+        if (!isfinite(targetWidth) || targetWidth <= 0) { %orig; return; }
+        target = frame;
+        target.origin.x = inset;
+        target.size.width = targetWidth;
+    } else {
+        // First setFrame: before the cell joins its table. Inset relative
+        // to the incoming frame so it never flashes full-width; the table
+        // pass corrects the geometry once the table is known. The stored
+        // values guard the provisional inset: deriving it from the incoming
+        // frame again would inset twice.
+        RSStyleState *state = RSStateForCell(self, NO);
+        if (state && state.appliedOriginX == frame.origin.x &&
+            state.appliedWidth == frame.size.width) {
+            %orig; return;
+        }
+        target = RSInsetFrame(frame, inset);
+        if (CGRectEqualToRect(target, frame)) { %orig; return; }
     }
+    // Idempotency on horizontal geometry only: if the cell is already at
+    // the target x/width, pass the frame through so y/height move freely.
+    if (target.origin.x == frame.origin.x && target.size.width == frame.size.width) {
+        %orig; return;
+    }
+    RSStyleState *state = RSStateForCell(self, YES);
+    state.appliedOriginX = target.origin.x;
+    state.appliedWidth = target.size.width;
     %orig(target);
 }
 
@@ -210,6 +290,20 @@ static CGRect RSInsetFrame(CGRect frame, CGFloat inset) {
 %end
 
 // ---------------------------------------------------------------------------
+// Table hook: assigns the corner set for visible rows after the table's own
+// layout pass (see RSTableDidLayout). The hook is a no-op for plain tables
+// and when the tweak is off.
+// ---------------------------------------------------------------------------
+%hook UITableView
+
+- (void)layoutSubviews {
+    %orig;
+    RSTableDidLayout(self);
+}
+
+%end
+
+// ---------------------------------------------------------------------------
 // Section spacing. PSListController is the Settings lists' table delegate
 // (it conforms to UITableViewDelegate per the theos Preferences headers), so
 // its header/footer heights are the gaps between sections. These two hooks
@@ -222,18 +316,24 @@ typedef CGFloat (*RSHeightForSectionIMP)(id, SEL, UITableView *, NSInteger);
 static RSHeightForSectionIMP sRSOrigHeaderHeight = NULL;
 static RSHeightForSectionIMP sRSOrigFooterHeight = NULL;
 
+// Sentinel heights must never have spacing added: UITableViewAutomaticDimension
+// (-1), 0 and CGFLOAT_MIN mean "no header/footer" (or "automatic"), and any
+// non-finite or sub-point height is not a real height. Adding spacing to
+// one of those (e.g. -1 + 8 = 7) would squash an automatic header/footer.
+static CGFloat RSGuardedSpacingHeight(CGFloat height, RSConfig config) {
+    if (!config.enabled || config.sectionSpacing <= 0) return height;
+    if (!isfinite(height) || height < 0 || height <= 1.0) return height;
+    return height + config.sectionSpacing;
+}
+
 static CGFloat RSHeaderHeight(id self, SEL cmd, UITableView *tableView, NSInteger section) {
     CGFloat height = sRSOrigHeaderHeight ? sRSOrigHeaderHeight(self, cmd, tableView, section) : 0;
-    RSConfig config = RSConfigCurrent();
-    if (config.enabled && config.sectionSpacing > 0) height += config.sectionSpacing;
-    return height;
+    return RSGuardedSpacingHeight(height, RSConfigCurrent());
 }
 
 static CGFloat RSFooterHeight(id self, SEL cmd, UITableView *tableView, NSInteger section) {
     CGFloat height = sRSOrigFooterHeight ? sRSOrigFooterHeight(self, cmd, tableView, section) : 0;
-    RSConfig config = RSConfigCurrent();
-    if (config.enabled && config.sectionSpacing > 0) height += config.sectionSpacing;
-    return height;
+    return RSGuardedSpacingHeight(height, RSConfigCurrent());
 }
 
 typedef void (*RSHookMessageExFn)(Class, SEL, IMP, IMP *);
@@ -255,8 +355,19 @@ static void RSInstallSpacingHooks(void) {
 
 // ---------------------------------------------------------------------------
 // Live refresh: the prefs panel posts RSReloadNotification on every change.
+// Radius/inset re-layout is cheap and unanimated, so known cells re-lay out
+// on every change (live preview while dragging). Height re-queries
+// (beginUpdates/endUpdates, reloadData) are the expensive, animated part:
+// they run once, 100 ms after the last change, so a slider drag does not
+// stack one endUpdates animation per step. The generation counter is the
+// debounce — there is no queued flag to leak on any exit path.
 // ---------------------------------------------------------------------------
-static BOOL sRSRefreshQueued = NO;
+static NSUInteger sRSRefreshGeneration = 0;
+
+static void RSRefreshCellsOnly(void) {
+    if (!NSThread.isMainThread || !sRSCells) return;
+    for (UITableViewCell *cell in sRSCells.allObjects) [cell setNeedsLayout];
+}
 
 static void RSRefreshTables(void) {
     if (!NSThread.isMainThread) return;
@@ -292,16 +403,69 @@ static void RSReloadNotificationCallback(CFNotificationCenterRef center, void *o
         });
         return;
     }
+    if (sRSHooksDisabled) return;
     RSConfigReload();
-    if (sRSRefreshQueued) return;
-    sRSRefreshQueued = YES;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        sRSRefreshQueued = NO;
+    RSRefreshCellsOnly();
+    NSUInteger generation = ++sRSRefreshGeneration;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (generation != sRSRefreshGeneration) return;
         RSRefreshTables();
     });
 }
 
+// ---------------------------------------------------------------------------
+// Crash-loop escape: if Settings crashes within ~5 s of launch three times
+// in a row, assume our hooks are the cause and stop installing them. A
+// launch that survives 5 s resets the counter — including a disabled launch,
+// so the hooks re-arm on the next launch (self-recovery). The kill switch
+// lives inside Settings, so a launch crash is the worst case.
+// ---------------------------------------------------------------------------
+static void RSResetLaunchCountAfterDelay(void) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        long zero = 0;
+        CFNumberRef zeroNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberLongType, &zero);
+        CFPreferencesSetAppValue(CFSTR("RSLaunchCount"),
+                                 zeroNum, (__bridge CFStringRef)RSPreferencesDomain);
+        CFPreferencesAppSynchronize((__bridge CFStringRef)RSPreferencesDomain);
+        if (zeroNum) CFRelease(zeroNum);
+    });
+}
+
+static void RSCheckCrashLoop(void) {
+    CFStringRef domain = (__bridge CFStringRef)RSPreferencesDomain;
+    CFPropertyListRef value = CFPreferencesCopyAppValue(CFSTR("RSLaunchCount"), domain);
+    long count = 0;
+    if (value) {
+        if (CFGetTypeID(value) == CFNumberGetTypeID()) {
+            CFNumberGetValue((CFNumberRef)value, kCFNumberLongType, &count);
+        }
+        CFRelease(value);
+    }
+    if (count >= 3) {
+        sRSHooksDisabled = YES;
+        RSResetLaunchCountAfterDelay();
+        return;
+    }
+    long next = count + 1;
+    CFNumberRef nextNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberLongType, &next);
+    CFPreferencesSetAppValue(CFSTR("RSLaunchCount"), nextNum, domain);
+    CFPreferencesAppSynchronize(domain);
+    if (nextNum) CFRelease(nextNum);
+    RSResetLaunchCountAfterDelay();
+}
+
 %ctor {
+    // Only the real Preferences app. The filter already scopes the load,
+    // but the Preferences framework shares the com.apple.Preferences bundle
+    // identifier, so a Bundles filter alone cannot tell the app apart from
+    // any other process that loads the framework — the main-bundle check
+    // is the definitive gate.
+    NSString *bundleID = NSBundle.mainBundle.bundleIdentifier;
+    if (![bundleID isEqualToString:@"com.apple.Preferences"]) return;
+    RSCheckCrashLoop();
+    if (sRSHooksDisabled) return;
     RSConfigReload();
     RSInstallSpacingHooks();
     CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL,

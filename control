@@ -4,7 +4,8 @@ Version: 1.0.0
 Architecture: iphoneos-arm
 Description: Round the Settings app's grouped-table cells — corner radius, side insets and section spacing, all adjustable.
 Section: Tweaks
-Depends: mobilesubstrate, preferenceloader
+Depends: mobilesubstrate, preferenceloader, firmware (>= 15.0)
+Conflicts: com.yourepo.cydiageek.roundprefs
 Maintainer: doimty
 Author: doimty
 Priority: optional
