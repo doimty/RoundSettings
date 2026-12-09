@@ -37,10 +37,10 @@ static BOOL RSBool(CFPropertyListRef value, BOOL fallback) {
 
 void RSConfigReload(void) {
     CFStringRef domain = (__bridge CFStringRef)RSPreferencesDomain;
-    CFPropertyListRef enabled = CFPreferencesCopyAppValue(CFSTR("enabled"), domain, kCFPreferencesCurrentUser);
-    CFPropertyListRef radius = CFPreferencesCopyAppValue(CFSTR("cornerRadius"), domain, kCFPreferencesCurrentUser);
-    CFPropertyListRef inset = CFPreferencesCopyAppValue(CFSTR("sideInset"), domain, kCFPreferencesCurrentUser);
-    CFPropertyListRef spacing = CFPreferencesCopyAppValue(CFSTR("sectionSpacing"), domain, kCFPreferencesCurrentUser);
+    CFPropertyListRef enabled = CFPreferencesCopyAppValue(CFSTR("enabled"), domain);
+    CFPropertyListRef radius = CFPreferencesCopyAppValue(CFSTR("cornerRadius"), domain);
+    CFPropertyListRef inset = CFPreferencesCopyAppValue(CFSTR("sideInset"), domain);
+    CFPropertyListRef spacing = CFPreferencesCopyAppValue(CFSTR("sectionSpacing"), domain);
     sRSConfig.enabled = RSBool(enabled, YES);
     sRSConfig.cornerRadius = (CGFloat)RSClampedDouble(radius, 12.0, 0.0, 24.0);
     sRSConfig.sideInset = (CGFloat)RSClampedDouble(inset, 10.0, 0.0, 32.0);
