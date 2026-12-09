@@ -1,5 +1,16 @@
 TARGET := iphone:clang:latest:15.0
-ARCHS := arm64 arm64e
+# arm64 ONLY — do not add arm64e back. The arm64e slice's ObjC class data is
+# ptrauth-signed by this toolchain, and iOS 15.1.1 rejects it at load time:
+# tapping the panel crashes Preferences in libobjc readClass (dlopen from
+# PSListController lazyLoadBundle), KERN_INVALID_ADDRESS with a poisoned
+# pointer-authentication failure. The same failure killed the main dylib's
+# RSStyleState class (fixed by removing that class), but this bundle's class,
+# RoundSettingsRootListController, is the panel's principal class and cannot
+# be removed. The arm64 slice has no ptrauth-signed class data (the crashing
+# pointer, the class's data pointer to its class_ro_t, is a plain pointer
+# there), and arm64 code runs fine on arm64e devices, so the panel loads.
+# The main tweak dylib stays universal — it has no ObjC class left.
+export ARCHS = arm64
 
 include $(THEOS)/makefiles/common.mk
 
