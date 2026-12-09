@@ -1,0 +1,105 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>items</key>
+	<array>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>RoundSettings</string>
+			<key>footerText</key>
+			<string>Round the Settings app's grouped-table cells. Changes apply immediately.</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.doimty.roundsettings</string>
+			<key>key</key>
+			<string>enabled</string>
+			<key>label</key>
+			<string>Enabled</string>
+			<key>PostNotification</key>
+			<string>com.doimty.roundsettings/ReloadPrefs</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>Appearance</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSliderCell</string>
+			<key>defaults</key>
+			<string>com.doimty.roundsettings</string>
+			<key>key</key>
+			<string>cornerRadius</string>
+			<key>label</key>
+			<string>Corner radius</string>
+			<key>min</key>
+			<real>0</real>
+			<key>max</key>
+			<real>24</real>
+			<key>default</key>
+			<real>12</real>
+			<key>showValue</key>
+			<true/>
+			<key>PostNotification</key>
+			<string>com.doimty.roundsettings/ReloadPrefs</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSliderCell</string>
+			<key>defaults</key>
+			<string>com.doimty.roundsettings</string>
+			<key>key</key>
+			<string>sideInset</string>
+			<key>label</key>
+			<string>Side inset</string>
+			<key>min</key>
+			<real>0</real>
+			<key>max</key>
+			<real>32</real>
+			<key>default</key>
+			<real>10</real>
+			<key>showValue</key>
+			<true/>
+			<key>PostNotification</key>
+			<string>com.doimty.roundsettings/ReloadPrefs</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSliderCell</string>
+			<key>defaults</key>
+			<string>com.doimty.roundsettings</string>
+			<key>key</key>
+			<string>sectionSpacing</string>
+			<key>label</key>
+			<string>Section spacing</string>
+			<key>min</key>
+			<real>0</real>
+			<key>max</key>
+			<real>30</real>
+			<key>default</key>
+			<real>8</real>
+			<key>showValue</key>
+			<true/>
+			<key>PostNotification</key>
+			<string>com.doimty.roundsettings/ReloadPrefs</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>footerText</key>
+			<string>Corner radius rounds each section's first and last rows; middle rows stay square so the section reads as one card. Side inset pulls the card in from the screen edges. Section spacing adds space between groups.</string>
+		</dict>
+	</array>
+	<key>title</key>
+	<string>RoundSettings</string>
+</dict>
+</plist>

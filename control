@@ -1,0 +1,10 @@
+Package: com.doimty.roundsettings
+Name: RoundSettings
+Version: 1.0.0
+Architecture: iphoneos-arm
+Description: Round the Settings app's grouped-table cells — corner radius, side insets and section spacing, all adjustable.
+Section: Tweaks
+Depends: mobilesubstrate, preferenceloader
+Maintainer: doimty
+Author: doimty
+Priority: optional
