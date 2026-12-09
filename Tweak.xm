@@ -133,7 +133,7 @@ static void RSRestoreStyle(UITableViewCell *cell) {
         cell.layer.cornerCurve = state.hostCornerCurve[0]
             ? [NSString stringWithUTF8String:state.hostCornerCurve] : nil;
         [CATransaction commit];
-        if (cell.backgroundView == (UIView *)state.hostBgView) {
+        if (cell.backgroundView == (__bridge UIView *)state.hostBgView) {
             cell.backgroundView.layer.cornerRadius = state.hostBgCornerRadius;
         }
         cell.contentView.layer.cornerRadius = state.hostContentCornerRadius;
@@ -191,7 +191,7 @@ static void RSApplyStyle(UITableViewCell *cell) {
         state.hostCornerCurve[sizeof(state.hostCornerCurve) - 1] = '\0';
         state.hostBgCornerRadius = cell.backgroundView.layer.cornerRadius;
         state.hostContentCornerRadius = cell.contentView.layer.cornerRadius;
-        state.hostBgView = cell.backgroundView;
+        state.hostBgView = (__bridge const void *)cell.backgroundView;
         state.ownsLayerShape = YES;
     }
     // The host may round grouped cells itself; two radii on one corner read
