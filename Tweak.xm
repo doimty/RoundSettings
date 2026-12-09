@@ -162,6 +162,25 @@ static void RSApplyStyle(UITableViewCell *cell) {
     if (!RSShouldStyleCell(cell, &table)) { RSRestoreStyle(cell); return; }
     if (!isfinite(cell.bounds.size.width) || !isfinite(cell.bounds.size.height) ||
         cell.bounds.size.width <= 0 || cell.bounds.size.height <= 0) return;
+    // Pin the background and content to the cell frame on BOTH sides.
+    // iOS 15's grouped table lays the background out relative to the
+    // table's own system margins (its right edge stays pinned to the
+    // system's right margin), so merely moving the cell frame leaves
+    // the card narrowed on the left only and the accessory hanging
+    // past the card. Forcing the background/content to the cell bounds
+    // makes the card follow the (symmetric, inset) cell frame exactly.
+    // Runs before the fast path below, so it holds on every layout
+    // pass even when the layer geometry is unchanged.
+    // The contentView is only pinned when the cell is not editing:
+    // swipe-to-delete and reorder slide the contentView, and pinning
+    // it would fight that animation (the origin.x check covers the
+    // swipe transient, before `editing` is set).
+    if (cell.backgroundView) cell.backgroundView.frame = cell.bounds;
+    if (cell.selectedBackgroundView) cell.selectedBackgroundView.frame = cell.bounds;
+    if (!cell.editing && !cell.showingDeleteConfirmation &&
+        cell.contentView.frame.origin.x >= 0) {
+        cell.contentView.frame = cell.bounds;
+    }
     RSStyleState state;
     if (!RSStateForCell(cell, &state)) RSZeroState(&state);
     if (!sRSCells) sRSCells = [NSHashTable weakObjectsHashTable];
@@ -286,14 +305,25 @@ static CGRect RSInsetFrame(CGRect frame, CGFloat inset) {
             }
             %orig; return;
         }
-        // Derive the horizontal geometry from the table, so the result is
-        // idempotent: the host handing the frame back with a new y/height
-        // can never walk the row left again.
-        CGFloat targetWidth = table.bounds.size.width - 2.0 * inset;
-        if (!isfinite(targetWidth) || targetWidth <= 0) { %orig; return; }
-        target = frame;
-        target.origin.x = inset;
-        target.size.width = targetWidth;
+        // iOS 15 grouped tables ALREADY inset the cell frame by the
+        // system grouped margin (20pt/side on a 428pt screen), so the
+        // incoming frame is the system-inset frame, not full-width.
+        // Inset RELATIVE to it, so our sideInset composes with (adds
+        // to) the system margin instead of replacing it. The old code
+        // derived an absolute frame from the table width (x = inset,
+        // width = tableW - 2*inset), which assumed the cell started
+        // full-width; it doesn't, so the left edge moved by the inset
+        // while the right edge stayed pinned to the system's margin
+        // and the accessory was pushed past the card.
+        // The stored values guard the relative inset: if the incoming
+        // frame already is our target (the host handing it back with
+        // a new y/height), pass it through instead of insetting twice.
+        RSStyleState state;
+        if (RSStateForCell(self, &state) && state.appliedOriginX == frame.origin.x &&
+            state.appliedWidth == frame.size.width) {
+            %orig; return;
+        }
+        target = RSInsetFrame(frame, inset);
     } else {
         // First setFrame: before the cell joins its table. Inset relative
         // to the incoming frame so it never flashes full-width; the table
