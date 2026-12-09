@@ -16,5 +16,15 @@ typedef struct {
 extern NSString * const RSPreferencesDomain;
 extern NSString * const RSReloadNotification;
 
+// C functions: Tweak.xm is compiled as Objective-C++, so the declarations
+// need C linkage to match the Objective-C implementation in RSSettings.m.
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 RSConfig RSConfigCurrent(void);
 void RSConfigReload(void);
+
+#ifdef __cplusplus
+}
+#endif
